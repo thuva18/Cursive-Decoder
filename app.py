@@ -188,23 +188,34 @@ with col_left:
     use_sample = False
     sample_path = SAMPLES_DIR / "test_letter.jpg"
     if sample_path.exists():
-        use_sample = st.button("▶  Use sample letter (test_letter.jpg)", use_container_width=True)
+        use_sample = st.button("▶  Use sample letter (test_letter.jpg)", width='stretch')
 
     image_path: str | None = None
+    ext: str | None = None
 
     if uploaded is not None:
-        # Save to a temp file the pipeline can read from disk
-        save_dir  = Path("samples")
-        save_dir.mkdir(exist_ok=True)
-        save_name = f"upload_{uuid.uuid4().hex[:8]}{Path(uploaded.name).suffix}"
-        save_path = save_dir / save_name
-        save_path.write_bytes(uploaded.read())
-        image_path = str(save_path.resolve())
-        st.image(str(save_path), caption="Uploaded image", use_container_width=True)
+        # Strict server-side validation of file extension
+        ext = Path(uploaded.name).suffix.lower()
+        allowed_exts = {".jpg", ".jpeg", ".png", ".tiff", ".tif"}
+        
+        # Strict server-side size check (10MB limit)
+        max_size_bytes = 10 * 1024 * 1024
+        
+        if ext not in allowed_exts:
+            st.error(f"Security error: File extension '{ext}' is not permitted.")
+            image_path = None
+        elif uploaded.size > max_size_bytes:
+            st.error(f"Security error: Uploaded file size ({uploaded.size / (1024*1024):.2f}MB) exceeds the 10MB limit.")
+            image_path = None
+        else:
+            # File is verified. Keep it in memory as placeholder for the run button,
+            # and render preview directly from memory without saving to disk yet.
+            image_path = "temp_upload"
+            st.image(uploaded, caption="Uploaded image", width='stretch')
 
     elif use_sample:
         image_path = str(sample_path.resolve())
-        st.image(str(sample_path), caption="Sample letter (1852)", use_container_width=True)
+        st.image(str(sample_path), caption="Sample letter (1852)", width='stretch')
 
 
 # ── Run button ─────────────────────────────────────────────────────────────────
@@ -213,12 +224,22 @@ if image_path:
     run_clicked = st.button(
         "🚀  Run Cursive Decoder Pipeline",
         type="primary",
-        use_container_width=True,
+        width='stretch',
     )
 
 
 # ── Pipeline execution ─────────────────────────────────────────────────────────
 if run_clicked and image_path:
+    # If the user is running an uploaded file, write it to disk for the duration of this run
+    temp_file_path: str | None = None
+    if image_path == "temp_upload" and uploaded is not None and ext is not None:
+        save_dir = Path("samples")
+        save_dir.mkdir(exist_ok=True)
+        save_name = f"upload_{uuid.uuid4().hex[:8]}{ext}"
+        save_path = save_dir / save_name
+        save_path.write_bytes(uploaded.getvalue())
+        image_path = str(save_path.resolve())
+        temp_file_path = image_path
 
     with col_right:
         st.subheader("Pipeline Progress")
@@ -233,40 +254,84 @@ if run_clicked and image_path:
         status_bar  = st.empty()
         error_slot  = st.empty()
 
-    # ── Create session ──────────────────────────────────────────────────────────
+    # Wrap everything in a try...finally to ensure cleanup of the temporary file
     try:
-        session_id = create_session(image_path)
-    except Exception as e:
-        st.error(f"Failed to create ADK session: {e}")
-        st.stop()
+        # ── Create session ──────────────────────────────────────────────────────────
+        try:
+            session_id = create_session(image_path)
+        except Exception as e:
+            st.error(f"Failed to create ADK session: {e}")
+            st.stop()
 
-    completed_stages: set[int] = set()
-    active_stage_idx: int | None = None
+        completed_stages: set[int] = set()
+        active_stage_idx: int | None = None
 
-    draft_transcript   = ""
-    flagged_terms_list = []
-    critic_status      = ""
-    research_findings  = []
-    final_output: dict | None = None
-    error_msg: str | None     = None
+        draft_transcript   = ""
+        flagged_terms_list = []
+        critic_status      = ""
+        research_findings  = []
+        final_output: dict | None = None
+        error_msg: str | None     = None
 
-    # ── Stream SSE events ───────────────────────────────────────────────────────
-    try:
-        for event in run_pipeline_sse(session_id, image_path):
-            author = event.get("author", "")
-            text   = extract_text(event)
+        # ── Stream SSE events ───────────────────────────────────────────────────────
+        try:
+            for event in run_pipeline_sse(session_id, image_path):
+                author = event.get("author", "")
+                text   = extract_text(event)
 
-            if event.get("error"):
-                error_msg = str(event["error"])[:300]
-                error_slot.error(f"⚠️ Pipeline error: {error_msg}")
-                break
+                if event.get("error"):
+                    error_msg = str(event["error"])[:300]
+                    error_slot.error(f"⚠️ Pipeline error: {error_msg}")
+                    break
 
-            if author not in STAGE_MAP:
-                continue
+                if author not in STAGE_MAP:
+                    continue
 
-            _, stage_idx = STAGE_MAP[author]
+                _, stage_idx = STAGE_MAP[author]
 
-            # Mark previous active stage as done
+                # Mark previous active stage as done
+                if active_stage_idx is not None and active_stage_idx not in completed_stages:
+                    completed_stages.add(active_stage_idx)
+                    label = ALL_STAGES[active_stage_idx]
+                    stage_slots[active_stage_idx].markdown(
+                        f'<span class="stage-done">✓  {label}</span>',
+                        unsafe_allow_html=True,
+                    )
+
+                # Mark current stage active
+                active_stage_idx = stage_idx
+                label = ALL_STAGES[stage_idx]
+                stage_slots[stage_idx].markdown(
+                    f'<span class="stage-active">◉  {label} …</span>',
+                    unsafe_allow_html=True,
+                )
+                status_bar.info(f"Running: **{label}**")
+
+                # Parse structured outputs
+                if text.strip():
+                    try:
+                        parsed = json.loads(text)
+                    except (json.JSONDecodeError, TypeError):
+                        parsed = None
+
+                    if author == "transcriber_agent" and parsed:
+                        draft_transcript   = parsed.get("draft_transcript", text)
+                        flagged_terms_list = parsed.get("flagged_terms", [])
+
+                    elif author == "loop_transcriber_agent" and parsed:
+                        draft_transcript   = parsed.get("draft_transcript", draft_transcript)
+                        flagged_terms_list = parsed.get("flagged_terms", [])
+
+                    elif author == "critic_agent" and parsed:
+                        critic_status = parsed.get("status", "")
+
+                    elif author == "research_agent" and parsed:
+                        research_findings = parsed.get("findings", [])
+
+                    elif author == "editor_agent":
+                        final_output = parsed
+
+            # Mark last active stage done
             if active_stage_idx is not None and active_stage_idx not in completed_stages:
                 completed_stages.add(active_stage_idx)
                 label = ALL_STAGES[active_stage_idx]
@@ -275,53 +340,20 @@ if run_clicked and image_path:
                     unsafe_allow_html=True,
                 )
 
-            # Mark current stage active
-            active_stage_idx = stage_idx
-            label = ALL_STAGES[stage_idx]
-            stage_slots[stage_idx].markdown(
-                f'<span class="stage-active">◉  {label} …</span>',
-                unsafe_allow_html=True,
-            )
-            status_bar.info(f"Running: **{label}**")
+            if not error_msg:
+                status_bar.success("✅ Pipeline complete!")
 
-            # Parse structured outputs
-            if text.strip():
-                try:
-                    parsed = json.loads(text)
-                except (json.JSONDecodeError, TypeError):
-                    parsed = None
-
-                if author == "transcriber_agent" and parsed:
-                    draft_transcript   = parsed.get("draft_transcript", text)
-                    flagged_terms_list = parsed.get("flagged_terms", [])
-
-                elif author == "loop_transcriber_agent" and parsed:
-                    draft_transcript   = parsed.get("draft_transcript", draft_transcript)
-                    flagged_terms_list = parsed.get("flagged_terms", [])
-
-                elif author == "critic_agent" and parsed:
-                    critic_status = parsed.get("status", "")
-
-                elif author == "research_agent" and parsed:
-                    research_findings = parsed.get("findings", [])
-
-                elif author == "editor_agent":
-                    final_output = parsed
-
-        # Mark last active stage done
-        if active_stage_idx is not None and active_stage_idx not in completed_stages:
-            completed_stages.add(active_stage_idx)
-            label = ALL_STAGES[active_stage_idx]
-            stage_slots[active_stage_idx].markdown(
-                f'<span class="stage-done">✓  {label}</span>',
-                unsafe_allow_html=True,
-            )
-
-        if not error_msg:
-            status_bar.success("✅ Pipeline complete!")
-
-    except Exception as exc:
-        error_slot.error(f"Connection error: {exc}")
+        except Exception as exc:
+            error_slot.error(f"Connection error: {exc}")
+    finally:
+        # Strict security requirement: delete temp files immediately after processing
+        if temp_file_path and os.path.exists(temp_file_path):
+            try:
+                os.remove(temp_file_path)
+            except Exception as e:
+                # Do not leak paths in printed warnings, just log generically
+                import logging
+                logging.getLogger(__name__).error("Failed to delete temporary uploaded file.")
 
     # ── Results ─────────────────────────────────────────────────────────────────
     st.divider()
