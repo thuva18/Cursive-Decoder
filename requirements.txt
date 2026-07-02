@@ -1,0 +1,6 @@
+google-adk
+mcp[cli]
+python-dotenv
+pillow
+pytest
+streamlit
